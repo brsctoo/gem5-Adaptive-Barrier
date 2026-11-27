@@ -213,14 +213,209 @@ index 0000000000..e1d2fd42c2
 +
 +print(f"Simulação encerrada no tick {m5.curTick()}.")
 +print(f"Motivo: {event.getCause()}")
-diff --git a/configs/projetos/p02/campanha_p02.py b/configs/projetos/p02/campanha_p02.py
+diff --git a/configs/projetos/p02/campanha_integ.py b/configs/projetos/p02/campanha_integ.py
 new file mode 100644
-index 0000000000..ee6c93065d
+index 0000000000..31f498e062
 --- /dev/null
-+++ b/configs/projetos/p02/campanha_p02.py
-@@ -0,0 +1,84 @@
++++ b/configs/projetos/p02/campanha_integ.py
+@@ -0,0 +1,91 @@
 +#!/usr/bin/env python3
-+"""Executa a matriz mínima do Projeto 2 e registra cada comando em JSONL."""
++"""Executa a campanha de integ e registra cada comando em JSONL."""
++import argparse
++import itertools
++import json
++import subprocess
++import time
++from pathlib import Path
++
++
++def combinations():
++    for algorithm, threads, perturb in itertools.product(("central", "dissem"), (1, 2, 4, 8, 16), (1, 2, 3)):
++        yield "integ", algorithm, threads, 10000, 0.0, perturb, "timing"
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument("gem5", type=Path)
++    parser.add_argument("--out", type=Path, default=Path("m5out/p02_integ"))
++    parser.add_argument("--limiar", type=int, default=8)
++    parser.add_argument("--dry-run", action="store_true")
++    parser.add_argument("--timeout", type=int, default=1200)
++    parser.add_argument("--iters", type=int, default=100)
++    args = parser.parse_args()
++    if args.iters <= 0:
++        parser.error("O número de iterações deve ser positivo.")
++    if args.timeout <= 0:
++        parser.error("O timeout deve ser maior que zero.")
++    script = Path(__file__).with_name("sistema_p02.py")
++    if not args.gem5.is_file():
++        parser.error(f"Executável gem5 não encontrado: {args.gem5}")
++    args.gem5 = args.gem5.resolve()
++    binary = Path(__file__).resolve().parents[3] / "workloads/p02/bin" / "integ"
++    if not binary.is_file():
++        parser.error(f"Programa não encontrado: {binary}")
++    if (args.out / "commands.jsonl").exists():
++        parser.error("Esta saída já tem uma campanha. Escolha outra pasta com --out.")
++    args.out.mkdir(parents=True, exist_ok=True)
++    log = args.out / "commands.jsonl"
++    with log.open("w") as output:
++        for index, (program, algorithm, threads, work, imbalance, perturb, cpu) in enumerate(combinations()):
++            run = args.out / f"{index:03d}-{program}-{algorithm}-p{threads}-w{work}-s{perturb}"
++            command = [str(args.gem5), "-d", str(run), str(script), "--threads", str(threads),
++                       "--alg", algorithm, "--limiar", str(args.limiar), "--prog", program,
++                       "--work", str(work), "--imbalance", str(imbalance), "--iters", str(args.iters),
++                       "--perturb", str(perturb), "--cpu", cpu]
++            output.write(json.dumps({"dir": str(run), "command": command}) + "\n")
++            output.flush()
++            if not args.dry_run:
++                # Não reutiliza uma pasta com resultados de outra execução.
++                run.mkdir(parents=True, exist_ok=False)
++
++                start = time.monotonic()
++                returncode = None
++                timed_out = False
++                error = ""
++
++                with (run / "stdout.txt").open("w", encoding="utf-8") as stdout:
++                    with (run / "stderr.txt").open("w", encoding="utf-8") as stderr:
++                        try:
++                            result = subprocess.run(
++                                command,
++                                stdout=stdout,
++                                stderr=stderr,
++                                timeout=args.timeout,
++                            )
++                            returncode = result.returncode
++                        except subprocess.TimeoutExpired:
++                            timed_out = True
++                        except OSError as exception:
++                            error = str(exception)
++
++                elapsed = time.monotonic() - start
++                status = {
++                    "returncode": returncode,
++                    "timed_out": timed_out,
++                    "elapsed_seconds": elapsed,
++                    "error": error,
++                }
++
++                with (run / "status.json").open("w", encoding="utf-8") as status_file:
++                    json.dump(status, status_file, indent=2)
++
++                print(
++                    f"{run.name}: retorno={returncode}, "
++                    f"timeout={timed_out}, duração={elapsed:.1f}s"
++                )
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/configs/projetos/p02/campanha_jacobi.py b/configs/projetos/p02/campanha_jacobi.py
+new file mode 100644
+index 0000000000..1d9593f9b5
+--- /dev/null
++++ b/configs/projetos/p02/campanha_jacobi.py
+@@ -0,0 +1,92 @@
++#!/usr/bin/env python3
++"""Executa a campanha de jacobi e registra cada comando em JSONL."""
++import argparse
++import itertools
++import json
++import subprocess
++import time
++from pathlib import Path
++
++
++def combinations():
++    for algorithm, threads, perturb in itertools.product(("central", "dissem"), (1, 2, 4, 8, 16), (1, 2, 3)):
++        for size in (128, 512):
++            yield "jacobi", algorithm, threads, size, 0.0, perturb, "timing"
++
++
++def main():
++    parser = argparse.ArgumentParser()
++    parser.add_argument("gem5", type=Path)
++    parser.add_argument("--out", type=Path, default=Path("m5out/p02_jacobi"))
++    parser.add_argument("--limiar", type=int, default=8)
++    parser.add_argument("--dry-run", action="store_true")
++    parser.add_argument("--timeout", type=int, default=1200)
++    parser.add_argument("--iters", type=int, default=100)
++    args = parser.parse_args()
++    if args.iters <= 0:
++        parser.error("O número de iterações deve ser positivo.")
++    if args.timeout <= 0:
++        parser.error("O timeout deve ser maior que zero.")
++    script = Path(__file__).with_name("sistema_p02.py")
++    if not args.gem5.is_file():
++        parser.error(f"Executável gem5 não encontrado: {args.gem5}")
++    args.gem5 = args.gem5.resolve()
++    binary = Path(__file__).resolve().parents[3] / "workloads/p02/bin" / "jacobi"
++    if not binary.is_file():
++        parser.error(f"Programa não encontrado: {binary}")
++    if (args.out / "commands.jsonl").exists():
++        parser.error("Esta saída já tem uma campanha. Escolha outra pasta com --out.")
++    args.out.mkdir(parents=True, exist_ok=True)
++    log = args.out / "commands.jsonl"
++    with log.open("w") as output:
++        for index, (program, algorithm, threads, work, imbalance, perturb, cpu) in enumerate(combinations()):
++            run = args.out / f"{index:03d}-{program}-{algorithm}-p{threads}-w{work}-s{perturb}"
++            command = [str(args.gem5), "-d", str(run), str(script), "--threads", str(threads),
++                       "--alg", algorithm, "--limiar", str(args.limiar), "--prog", program,
++                       "--work", str(work), "--imbalance", str(imbalance), "--iters", str(args.iters),
++                       "--perturb", str(perturb), "--cpu", cpu]
++            output.write(json.dumps({"dir": str(run), "command": command}) + "\n")
++            output.flush()
++            if not args.dry_run:
++                # Não reutiliza uma pasta com resultados de outra execução.
++                run.mkdir(parents=True, exist_ok=False)
++
++                start = time.monotonic()
++                returncode = None
++                timed_out = False
++                error = ""
++
++                with (run / "stdout.txt").open("w", encoding="utf-8") as stdout:
++                    with (run / "stderr.txt").open("w", encoding="utf-8") as stderr:
++                        try:
++                            result = subprocess.run(
++                                command,
++                                stdout=stdout,
++                                stderr=stderr,
++                                timeout=args.timeout,
++                            )
++                            returncode = result.returncode
++                        except subprocess.TimeoutExpired:
++                            timed_out = True
++                        except OSError as exception:
++                            error = str(exception)
++
++                elapsed = time.monotonic() - start
++                status = {
++                    "returncode": returncode,
++                    "timed_out": timed_out,
++                    "elapsed_seconds": elapsed,
++                    "error": error,
++                }
++
++                with (run / "status.json").open("w", encoding="utf-8") as status_file:
++                    json.dump(status, status_file, indent=2)
++
++                print(
++                    f"{run.name}: retorno={returncode}, "
++                    f"timeout={timed_out}, duração={elapsed:.1f}s"
++                )
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/configs/projetos/p02/campanha_micro.py b/configs/projetos/p02/campanha_micro.py
+new file mode 100644
+index 0000000000..5cb0af8e09
+--- /dev/null
++++ b/configs/projetos/p02/campanha_micro.py
+@@ -0,0 +1,92 @@
++#!/usr/bin/env python3
++"""Executa a campanha de micro e registra cada comando em JSONL."""
 +import argparse
 +import itertools
 +import json
@@ -233,22 +428,30 @@ index 0000000000..ee6c93065d
 +    for algorithm, threads, perturb in itertools.product(("central", "dissem"), (1, 2, 4, 8, 16), (1, 2, 3)):
 +        for work, imbalance in itertools.product((0, 1000, 10000), (0.0, 0.5)):
 +            yield "micro", algorithm, threads, work, imbalance, perturb, "timing"
-+        for size in (128, 512):
-+            yield "jacobi", algorithm, threads, size, 0.0, perturb, "timing"
-+        yield "integ", algorithm, threads, 10000, 0.0, perturb, "timing"
 +
 +
 +def main():
 +    parser = argparse.ArgumentParser()
 +    parser.add_argument("gem5", type=Path)
-+    parser.add_argument("--out", type=Path, default=Path("m5out/p02"))
++    parser.add_argument("--out", type=Path, default=Path("m5out/p02_micro"))
 +    parser.add_argument("--limiar", type=int, default=8)
 +    parser.add_argument("--dry-run", action="store_true")
 +    parser.add_argument("--timeout", type=int, default=1200)
++    parser.add_argument("--iters", type=int, default=100)
 +    args = parser.parse_args()
++    if args.iters <= 0:
++        parser.error("O número de iterações deve ser positivo.")
 +    if args.timeout <= 0:
 +        parser.error("O timeout deve ser maior que zero.")
 +    script = Path(__file__).with_name("sistema_p02.py")
++    if not args.gem5.is_file():
++        parser.error(f"Executável gem5 não encontrado: {args.gem5}")
++    args.gem5 = args.gem5.resolve()
++    binary = Path(__file__).resolve().parents[3] / "workloads/p02/bin" / "micro"
++    if not binary.is_file():
++        parser.error(f"Programa não encontrado: {binary}")
++    if (args.out / "commands.jsonl").exists():
++        parser.error("Esta saída já tem uma campanha. Escolha outra pasta com --out.")
 +    args.out.mkdir(parents=True, exist_ok=True)
 +    log = args.out / "commands.jsonl"
 +    with log.open("w") as output:
@@ -256,7 +459,7 @@ index 0000000000..ee6c93065d
 +            run = args.out / f"{index:03d}-{program}-{algorithm}-p{threads}-w{work}-s{perturb}"
 +            command = [str(args.gem5), "-d", str(run), str(script), "--threads", str(threads),
 +                       "--alg", algorithm, "--limiar", str(args.limiar), "--prog", program,
-+                       "--work", str(work), "--imbalance", str(imbalance), "--iters", "100",
++                       "--work", str(work), "--imbalance", str(imbalance), "--iters", str(args.iters),
 +                       "--perturb", str(perturb), "--cpu", cpu]
 +            output.write(json.dumps({"dir": str(run), "command": command}) + "\n")
 +            output.flush()
@@ -305,15 +508,16 @@ index 0000000000..ee6c93065d
 +    main()
 diff --git a/configs/projetos/p02/extrai_p02.py b/configs/projetos/p02/extrai_p02.py
 new file mode 100644
-index 0000000000..59a5569f6c
+index 0000000000..19c8728642
 --- /dev/null
 +++ b/configs/projetos/p02/extrai_p02.py
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,168 @@
 +#!/usr/bin/env python3
 +"""Lê a região medida e confere os contadores do monitor."""
 +import argparse
 +import configparser
 +import csv
++import json
 +import math
 +import shlex
 +from pathlib import Path
@@ -353,6 +557,12 @@ index 0000000000..59a5569f6c
 +
 +
 +def extract(path):
++    status_path = path.parent / "status.json"
++    status = None
++    if status_path.is_file():
++        status = json.loads(status_path.read_text(encoding="utf-8"))
++        if status.get("timed_out") or status.get("returncode") != 0 or status.get("error"):
++            raise ValueError("Execução falhou ou atingiu o tempo limite; consulte status.json.")
 +    stats = read_stats(path)
 +    options = read_options(path.parent / "config.ini")
 +    program = options["program"]
@@ -400,6 +610,13 @@ index 0000000000..59a5569f6c
 +        "arrival_spread_mean": stats[monitor + "arrivalSpread::mean"],
 +        "release_latency_mean": stats[monitor + "releaseLatency::mean"],
 +    }
++    if status is not None:
++        row["host_seconds"] = status["elapsed_seconds"]
++    for metric in ("waitDist", "arrivalSpread", "releaseLatency"):
++        prefix = monitor + metric
++        row[metric + "_overflow_fraction"] = (
++            stats.get(prefix + "::overflows", 0) / stats[prefix + "::samples"]
++        )
 +    if threads == 1:
 +        wait = stats[monitor + "waitTicks"]
 +    else:
@@ -430,7 +647,17 @@ index 0000000000..59a5569f6c
 +    parser.add_argument("root", type=Path)
 +    parser.add_argument("--csv", type=Path, default=Path("p02.csv"))
 +    args = parser.parse_args()
-+    paths = [args.root / "stats.txt"] if (args.root / "stats.txt").is_file() else sorted(args.root.glob("*/stats.txt"))
++    manifest = args.root / "commands.jsonl"
++    if (args.root / "stats.txt").is_file():
++        paths = [args.root / "stats.txt"]
++    elif manifest.is_file():
++        # Inclui também execuções que falharam antes de gerar stats.txt.
++        paths = []
++        for line in manifest.read_text(encoding="utf-8").splitlines():
++            run = Path(json.loads(line)["dir"])
++            paths.append(args.root / run.name / "stats.txt")
++    else:
++        paths = sorted(args.root.glob("*/stats.txt"))
 +    if not paths:
 +        parser.error("Nenhum stats.txt encontrado.")
 +    rows = []
@@ -455,10 +682,10 @@ index 0000000000..59a5569f6c
 +    main()
 diff --git a/configs/projetos/p02/sistema_p02.py b/configs/projetos/p02/sistema_p02.py
 new file mode 100644
-index 0000000000..841f032892
+index 0000000000..b9d6e22d2b
 --- /dev/null
 +++ b/configs/projetos/p02/sistema_p02.py
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,156 @@
 +import argparse
 +from pathlib import Path
 +
@@ -496,8 +723,12 @@ index 0000000000..841f032892
 +)
 +
 +parser.add_argument("--no-monitor", action="store_true")
++parser.add_argument("--hist-max", type=int, default=100_000_000)
++parser.add_argument("--hist-buckets", type=int, default=1000)
 +
 +args = parser.parse_args()
++if args.hist_max <= 0 or args.hist_buckets <= 0:
++    parser.error("A faixa e a quantidade de faixas do histograma devem ser positivas.")
 +
 +if args.threads <= 0 or args.iters <= 0:
 +    parser.error("Threads e iterações devem ser maiores que zero.")
@@ -585,8 +816,8 @@ index 0000000000..841f032892
 +    system.barrier_monitor = BarrierMonitor(
 +        participants=args.threads,
 +        cpus=system.cpu,
-+        hist_max=1_000_000,
-+        hist_buckets=100,
++        hist_max=args.hist_max,
++        hist_buckets=args.hist_buckets,
 +    )
 +
 +system.workload = SEWorkload.init_compatible(str(binary))
@@ -2713,7 +2944,7 @@ index 0000000000..1d2b057d54
 +}
 diff --git a/workloads/p02/teste_cache_threads.cc b/workloads/p02/teste_cache_threads.cc
 new file mode 100644
-index 0000000000..34f9cb3d4c
+index 0000000000..970e623e68
 --- /dev/null
 +++ b/workloads/p02/teste_cache_threads.cc
 @@ -0,0 +1,64 @@
@@ -2723,7 +2954,7 @@ index 0000000000..34f9cb3d4c
 +
 +#include <gem5/m5ops.h>
 +
-+constexpr unsigned increments = 1000;
++constexpr unsigned increments = 2000;
 +
 +alignas(64) std::atomic<unsigned> counter{0};
 +alignas(64) std::atomic<unsigned> turn{0};

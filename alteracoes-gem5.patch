@@ -1,9 +1,9 @@
 diff --git a/configs/barreira/teste_m5_barreira.py b/configs/barreira/teste_m5_barreira.py
 new file mode 100644
-index 0000000000..b9dad2a246
+index 0000000000..5a2cd96e51
 --- /dev/null
 +++ b/configs/barreira/teste_m5_barreira.py
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,74 @@
 +from pathlib import Path
 +
 +import m5
@@ -19,11 +19,6 @@ index 0000000000..b9dad2a246
 +    SystemXBar,
 +    TimingSimpleCPU,
 +    VoltageDomain,
-+)
-+
-+system.barrier_monitor = BarrierMonitor(
-+    participants=1,
-+    cpus=[system.cpu],
 +)
 +
 +# Localiza o executável a partir da localização deste script.
@@ -220,16 +215,17 @@ index 0000000000..e1d2fd42c2
 +print(f"Motivo: {event.getCause()}")
 diff --git a/configs/projetos/p02/campanha_p02.py b/configs/projetos/p02/campanha_p02.py
 new file mode 100644
-index 0000000000..05ea2ad655
+index 0000000000..ee6c93065d
 --- /dev/null
 +++ b/configs/projetos/p02/campanha_p02.py
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,84 @@
 +#!/usr/bin/env python3
 +"""Executa a matriz mínima do Projeto 2 e registra cada comando em JSONL."""
 +import argparse
 +import itertools
 +import json
 +import subprocess
++import time
 +from pathlib import Path
 +
 +
@@ -248,7 +244,10 @@ index 0000000000..05ea2ad655
 +    parser.add_argument("--out", type=Path, default=Path("m5out/p02"))
 +    parser.add_argument("--limiar", type=int, default=8)
 +    parser.add_argument("--dry-run", action="store_true")
++    parser.add_argument("--timeout", type=int, default=1200)
 +    args = parser.parse_args()
++    if args.timeout <= 0:
++        parser.error("O timeout deve ser maior que zero.")
 +    script = Path(__file__).with_name("sistema_p02.py")
 +    args.out.mkdir(parents=True, exist_ok=True)
 +    log = args.out / "commands.jsonl"
@@ -262,17 +261,54 @@ index 0000000000..05ea2ad655
 +            output.write(json.dumps({"dir": str(run), "command": command}) + "\n")
 +            output.flush()
 +            if not args.dry_run:
-+                subprocess.run(command, check=True)
++                # Não reutiliza uma pasta com resultados de outra execução.
++                run.mkdir(parents=True, exist_ok=False)
++
++                start = time.monotonic()
++                returncode = None
++                timed_out = False
++                error = ""
++
++                with (run / "stdout.txt").open("w", encoding="utf-8") as stdout:
++                    with (run / "stderr.txt").open("w", encoding="utf-8") as stderr:
++                        try:
++                            result = subprocess.run(
++                                command,
++                                stdout=stdout,
++                                stderr=stderr,
++                                timeout=args.timeout,
++                            )
++                            returncode = result.returncode
++                        except subprocess.TimeoutExpired:
++                            timed_out = True
++                        except OSError as exception:
++                            error = str(exception)
++
++                elapsed = time.monotonic() - start
++                status = {
++                    "returncode": returncode,
++                    "timed_out": timed_out,
++                    "elapsed_seconds": elapsed,
++                    "error": error,
++                }
++
++                with (run / "status.json").open("w", encoding="utf-8") as status_file:
++                    json.dump(status, status_file, indent=2)
++
++                print(
++                    f"{run.name}: retorno={returncode}, "
++                    f"timeout={timed_out}, duração={elapsed:.1f}s"
++                )
 +
 +
 +if __name__ == "__main__":
 +    main()
 diff --git a/configs/projetos/p02/extrai_p02.py b/configs/projetos/p02/extrai_p02.py
 new file mode 100644
-index 0000000000..001847783b
+index 0000000000..59a5569f6c
 --- /dev/null
 +++ b/configs/projetos/p02/extrai_p02.py
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,144 @@
 +#!/usr/bin/env python3
 +"""Lê a região medida e confere os contadores do monitor."""
 +import argparse
@@ -333,7 +369,10 @@ index 0000000000..001847783b
 +    episodes = stats[monitor + "barriersCompleted::1"]
 +    early = stats[monitor + "earlyDepartures"]
 +    invalid = stats[monitor + "invalidEvents"]
-+    arrivals = [stats[monitor + f"arrivals::{tid}"] for tid in range(threads)]
++    if threads == 1:
++        arrivals = [stats[monitor + "arrivals"]]
++    else:
++        arrivals = [stats[monitor + f"arrivals::{tid}"] for tid in range(threads)]
 +    release_samples = stats[monitor + "releaseLatency::samples"]
 +    wait_samples = stats[monitor + "waitDist::samples"]
 +
@@ -361,12 +400,20 @@ index 0000000000..001847783b
 +        "arrival_spread_mean": stats[monitor + "arrivalSpread::mean"],
 +        "release_latency_mean": stats[monitor + "releaseLatency::mean"],
 +    }
-+    wait = sum(stats[monitor + f"waitTicks::{tid}"] for tid in range(threads))
++    if threads == 1:
++        wait = stats[monitor + "waitTicks"]
++    else:
++        wait = sum(stats[monitor + f"waitTicks::{tid}"] for tid in range(threads))
 +    row["wait_fraction"] = wait / (threads * stats["simTicks"]) if not errors else ""
 +
 +    # Usa somente os totais, sem somá-los novamente com os requisitantes.
 +    for level in ("l1d", "l2"):
-+        caches = [f"system.cpu{tid}.dcache." for tid in range(threads)] if level == "l1d" else ["system.l2."]
++        if level == "l2":
++            caches = ["system.l2."]
++        elif threads == 1:
++            caches = ["system.cpu.dcache."]
++        else:
++            caches = [f"system.cpu{tid}.dcache." for tid in range(threads)]
 +        for metric in ("lockedRMWs::total", "amoOps::total", "snoopInvalidations", "demandMisses::total"):
 +            count = 0
 +            for cache in caches:
@@ -622,38 +669,6 @@ index 0000000000..a98b585b21
 +#define P02_BARRIER_CTRL 0
 +
 +#endif
-diff --git a/src/cpu/timebuf.hh b/src/cpu/timebuf.hh
-index 9810286c05..f159c8a01e 100644
---- a/src/cpu/timebuf.hh
-+++ b/src/cpu/timebuf.hh
-@@ -30,7 +30,6 @@
- #define __BASE_TIMEBUF_HH__
- 
- #include <cassert>
--#include <cstring>
- #include <vector>
- 
- namespace gem5
-@@ -145,8 +144,7 @@ class TimeBuffer
-         char *ptr = data;
-         for (unsigned i = 0; i < size; i++) {
-             index[i] = ptr;
--            std::memset(ptr, 0, sizeof(T));
--            new (ptr) T;
-+            new (ptr) T();
-             ptr += sizeof(T);
-         }
- 
-@@ -185,8 +183,7 @@ class TimeBuffer
-         if (ptr >= (int)size)
-             ptr -= size;
-         (reinterpret_cast<T *>(index[ptr]))->~T();
--        std::memset(index[ptr], 0, sizeof(T));
--        new (index[ptr]) T;
-+        new (index[ptr]) T();
-     }
- 
-   protected:
 diff --git a/src/mem/cache/base.cc b/src/mem/cache/base.cc
 index f6563e176e..a070785eb6 100644
 --- a/src/mem/cache/base.cc
@@ -793,10 +808,10 @@ index 0000000000..9e79c2d0c2
 +DebugFlag("BarrierMonitor")
 diff --git a/src/projetos/p02/barrier_monitor.cc b/src/projetos/p02/barrier_monitor.cc
 new file mode 100644
-index 0000000000..dbafc8baa0
+index 0000000000..b4a70800eb
 --- /dev/null
 +++ b/src/projetos/p02/barrier_monitor.cc
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,227 @@
 +/* Etapa 02 */
 +
 +#include "projetos/p02/barrier_monitor.hh"
@@ -862,7 +877,8 @@ index 0000000000..dbafc8baa0
 +        Tick histMax = (*monitor).params().hist_max;
 +        unsigned histBuckets = (*monitor).params().hist_buckets;
 +
-+        fatal_if(histMax == 0 || histBuckets == 0, "O limite e o número de faixas devem ser maiores que zero.");
++        fatal_if(histMax == 0 || histBuckets == 0, 
++            "O limite e o número de faixas devem ser maiores que zero.");
 +
 +        Tick bucketSize = histMax / histBuckets;
 +
@@ -1194,15 +1210,15 @@ index 0000000000..ae3c172604
 +/bin/
 diff --git a/workloads/p02/Makefile b/workloads/p02/Makefile
 new file mode 100644
-index 0000000000..9781dc48bf
+index 0000000000..d47b917f24
 --- /dev/null
 +++ b/workloads/p02/Makefile
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,71 @@
 +CXX = g++
 +CXXFLAGS = -O2 -std=c++17 -pthread -Wall -Wextra -I../../include
 +
 +COMMON = barreira.cc central.cc dissem.cc
-+HEADERS = barreira.h central.h dissem.h ../../include/gem5/p02_barrier_events.h
++HEADERS = barreira.h central.h dissem.h delay.h ../../include/gem5/p02_barrier_events.h
 +M5LIB = ../../util/m5/build/x86/out/libm5.a
 +M5HEADERS = ../../include/gem5/m5ops.h
 +
@@ -1214,7 +1230,7 @@ index 0000000000..9781dc48bf
 +
 +sequential: bin/micro_seq bin/jacobi_seq bin/integ_seq
 +
-+sim: bin/micro bin/micro_noevents bin/jacobi bin/integ bin/atomic_counter bin/teste_m5_barrier bin/teste_monitor
++sim: bin/micro bin/micro_noevents bin/jacobi bin/integ bin/atomic_counter bin/teste_m5_barrier bin/teste_monitor bin/teste_cache_threads
 +
 +bin:
 +	mkdir -p bin
@@ -1255,6 +1271,9 @@ index 0000000000..9781dc48bf
 +bin/atomic_counter: atomic_counter.cc $(M5HEADERS) $(M5LIB) | bin
 +	$(CXX) $(CXXFLAGS) -static atomic_counter.cc $(M5LIB) -o bin/atomic_counter
 +
++bin/teste_cache_threads: teste_cache_threads.cc $(M5HEADERS) $(M5LIB) | bin
++	$(CXX) $(CXXFLAGS) -static teste_cache_threads.cc $(M5LIB) -o bin/teste_cache_threads
++
 +bin/teste_m5_barrier: teste_m5_barrier.cc $(HEADERS) $(M5HEADERS) $(M5LIB) | bin
 +	$(CXX) $(CXXFLAGS) -static teste_m5_barrier.cc $(M5LIB) -o bin/teste_m5_barrier
 +
@@ -1262,6 +1281,7 @@ index 0000000000..9781dc48bf
 +	$(CXX) $(CXXFLAGS) -static teste_monitor.cc $(M5LIB) -o bin/teste_monitor
 +
 +clean:
++	rm -f bin/teste_cache_threads
 +	rm -f bin/micro_noevents
 +	rm -f bin/micro_seq bin/jacobi_seq bin/integ_seq
 +	rm -f bin/micro_native bin/jacobi_native bin/integ_native bin/barrier_stress bin/micro bin/jacobi bin/integ bin/atomic_counter bin/teste_m5_barrier bin/teste_monitor
@@ -1388,13 +1408,15 @@ index 0000000000..85f20768cc
 +);
 diff --git a/workloads/p02/barrier_stress.cc b/workloads/p02/barrier_stress.cc
 new file mode 100644
-index 0000000000..cfca7e4dd6
+index 0000000000..a56feb1e88
 --- /dev/null
 +++ b/workloads/p02/barrier_stress.cc
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,48 @@
 +#include <cassert>
 +#include <atomic>
 +#include <memory>
++#include <iostream>
++#include <random>
 +#include <thread>
 +#include <vector>
 +
@@ -1402,23 +1424,39 @@ index 0000000000..cfca7e4dd6
 +
 +int main()
 +{
-+    for (unsigned participants : {1u, 2u, 3u, 5u, 8u}) {
++    for (unsigned participants = 1; participants <= 16; participants++) {
 +        for (Algorithm algorithm : {Algorithm::Central, Algorithm::Dissem}) {
 +            auto barrier = createBarrier(algorithm, participants, 1, 4);
 +            struct alignas(CACHE_LINE) Slot { std::atomic<unsigned> episode{0}; };
 +            std::vector<Slot> slots(participants);
 +            auto worker = [&](unsigned tid) {
++                std::mt19937 generator(1 + tid);
 +                for (unsigned episode = 1; episode <= 10000; ++episode) {
 +                    slots[tid].episode.store(episode, std::memory_order_relaxed);
++
++                    // Varia a ordem das chegadas em cada episódio.
++                    unsigned delay = generator() % 300;
++                    for (volatile unsigned i = 0; i < delay; i++) {
++                    }
++
 +                    barrier->wait(tid);
-+                    for (auto &slot : slots)
-+                        assert(slot.episode.load(std::memory_order_acquire) >= episode);
++                    for (auto &slot : slots) {
++                        unsigned value = slot.episode.load(std::memory_order_acquire);
++                        assert(value == episode || value == episode + 1);
++                    }
 +                }
 +            };
 +            std::vector<std::thread> threads;
 +            for (unsigned tid = 1; tid < participants; ++tid) threads.emplace_back(worker, tid);
 +            worker(0);
 +            for (auto &thread : threads) thread.join();
++
++            const char *name = "central";
++            if (algorithm == Algorithm::Dissem) {
++                name = "dissem";
++            }
++            std::cout << name << ": " << participants
++                      << " participantes, 10000 episódios: OK" << std::endl;
 +        }
 +    }
 +}
@@ -1487,6 +1525,24 @@ index 0000000000..a7efa75bad
 +
 +    std::unique_ptr<ThreadSense[]> localSense;
 +};
+diff --git a/workloads/p02/delay.h b/workloads/p02/delay.h
+new file mode 100644
+index 0000000000..14784bea0e
+--- /dev/null
++++ b/workloads/p02/delay.h
+@@ -0,0 +1,12 @@
++#pragma once
++
++#include <chrono>
++
++inline void busyDelay(unsigned microseconds)
++{
++    auto start = std::chrono::steady_clock::now();
++    auto duration = std::chrono::microseconds(microseconds);
++
++    while (std::chrono::steady_clock::now() - start < duration) {
++    }
++}
 diff --git a/workloads/p02/dissem.cc b/workloads/p02/dissem.cc
 new file mode 100644
 index 0000000000..c0c78e1b53
@@ -1591,10 +1647,10 @@ index 0000000000..3128633720
 +};
 diff --git a/workloads/p02/integ.cc b/workloads/p02/integ.cc
 new file mode 100644
-index 0000000000..16a50f38df
+index 0000000000..e71c0d4f53
 --- /dev/null
 +++ b/workloads/p02/integ.cc
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,221 @@
 +#include <cstdint>
 +#include <functional>
 +#include <iomanip>
@@ -1605,6 +1661,7 @@ index 0000000000..16a50f38df
 +#include <thread>
 +#include <vector>
 +#include "central.h"
++#include "delay.h"
 +
 +struct Params
 +{
@@ -1643,8 +1700,8 @@ index 0000000000..16a50f38df
 +    double &result
 +){
 +    std::mt19937 generator(params.seed + tid);
-+    unsigned delay = generator() % 300;
-+    for (volatile unsigned i = 0; i < delay; i++) { }
++    unsigned delay = generator() % 5;
++    busyDelay(delay);
 +
 +    for (unsigned i = 0; i < params.warmup; i++) {
 +        // Calcula as parciais (retangulos)
@@ -1817,7 +1874,7 @@ index 0000000000..16a50f38df
 +}
 diff --git a/workloads/p02/jacobi.cc b/workloads/p02/jacobi.cc
 new file mode 100644
-index 0000000000..e25b1af52c
+index 0000000000..b60a8e8926
 --- /dev/null
 +++ b/workloads/p02/jacobi.cc
 @@ -0,0 +1,284 @@
@@ -1832,6 +1889,7 @@ index 0000000000..e25b1af52c
 +
 +#include "barreira.h"
 +#include "central.h"
++#include "delay.h"
 +
 +struct Params {
 +    unsigned threads = 4;
@@ -1881,9 +1939,8 @@ index 0000000000..e25b1af52c
 +)
 +{
 +    std::mt19937 delayGenerator(params.seed + tid);
-+    unsigned delay = delayGenerator() % 300;
-+
-+    for (volatile unsigned i = 0; i < delay; i++) {}
++    unsigned delay = delayGenerator() % 5;
++    busyDelay(delay);
 +
 +    // Cada thread tem seus ponteiros
 +    std::vector<std::vector<uint64_t>> *current = &gridA;
@@ -2107,7 +2164,7 @@ index 0000000000..e25b1af52c
 +}
 diff --git a/workloads/p02/micro.cc b/workloads/p02/micro.cc
 new file mode 100644
-index 0000000000..8688ceece7
+index 0000000000..4441874cac
 --- /dev/null
 +++ b/workloads/p02/micro.cc
 @@ -0,0 +1,222 @@
@@ -2123,6 +2180,7 @@ index 0000000000..8688ceece7
 +#include <sstream>
 +#include <string>
 +#include "central.h"
++#include "delay.h"
 +
 +struct Params
 +{
@@ -2169,9 +2227,8 @@ index 0000000000..8688ceece7
 +)
 +{
 +    std::mt19937 delayGenerator(params.seed + tid);
-+    unsigned delay = delayGenerator() % 300;
-+
-+    for (volatile unsigned i = 0; i < delay; i++) {}
++    unsigned delay = delayGenerator() % 5;
++    busyDelay(delay);
 +
 +    std::mt19937 generator(params.seed + tid);
 +    uint64_t total = 0;
@@ -2335,7 +2392,7 @@ index 0000000000..8688ceece7
 +}
 diff --git a/workloads/p02/sequential/integ_seq.cc b/workloads/p02/sequential/integ_seq.cc
 new file mode 100644
-index 0000000000..e3f455ffe6
+index 0000000000..76ede6f0ad
 --- /dev/null
 +++ b/workloads/p02/sequential/integ_seq.cc
 @@ -0,0 +1,98 @@
@@ -2407,7 +2464,7 @@ index 0000000000..e3f455ffe6
 +
 +    for (unsigned iteration = 0; iteration < iters; iteration++) {
 +
-+        // Calcula cada parcial, uma de cada vez.
++        // Calcula os parciais
 +        for (unsigned tid = 0; tid < threads; tid++) {
 +            uint64_t first = n * tid / threads;
 +            uint64_t end = (n * tid + n) / threads;
@@ -2421,7 +2478,7 @@ index 0000000000..e3f455ffe6
 +            partial[tid] = sum;
 +        }
 +
-+        // Combina as parciais na mesma ordem do paralelo.
++        // Combina as parciais
 +        result = 0.0;
 +
 +        for (unsigned tid = 0; tid < threads; tid++) {
@@ -2439,7 +2496,7 @@ index 0000000000..e3f455ffe6
 +}
 diff --git a/workloads/p02/sequential/jacobi_seq.cc b/workloads/p02/sequential/jacobi_seq.cc
 new file mode 100644
-index 0000000000..85c439deed
+index 0000000000..3b0ae2821c
 --- /dev/null
 +++ b/workloads/p02/sequential/jacobi_seq.cc
 @@ -0,0 +1,105 @@
@@ -2455,7 +2512,7 @@ index 0000000000..85c439deed
 +    unsigned size = 128;
 +    unsigned iters = 20;
 +
-+    // Lê os argumentos.
++    // Lê os argumentos
 +    for (int i = 1; i < argc; i += 2) {
 +        std::string option = argv[i];
 +
@@ -2500,13 +2557,13 @@ index 0000000000..85c439deed
 +        return 1;
 +    }
 +
-+    // Cria a primeira matriz.
++    // Cria a matriz
 +    std::vector<std::vector<uint64_t>> current(
 +        size,
 +        std::vector<uint64_t>(size, 1)
 +    );
 +
-+    // Define as bordas fixas.
++    // Bordas fixas
 +    for (unsigned i = 0; i < size; i++) {
 +        current[0][i] = 100;
 +        current[size - 1][i] = 100;
@@ -2514,10 +2571,10 @@ index 0000000000..85c439deed
 +        current[i][size - 1] = 100;
 +    }
 +
-+    // A segunda matriz começa igual à primeira.
++    // Cria a segunda matriz
 +    std::vector<std::vector<uint64_t>> next = current;
 +
-+    // Executa as iterações.
++    // Executa as iterações
 +    for (unsigned iteration = 0; iteration < iters; iteration++) {
 +        for (unsigned row = 1; row < size - 1; row++) {
 +            for (unsigned column = 1; column < size - 1; column++) {
@@ -2534,7 +2591,7 @@ index 0000000000..85c439deed
 +        std::swap(current, next);
 +    }
 +
-+    // Soma os pontos da matriz final.
++    // Soma os pontos da matriz
 +    uint64_t total = 0;
 +
 +    for (unsigned row = 0; row < size; row++) {
@@ -2550,7 +2607,7 @@ index 0000000000..85c439deed
 +}
 diff --git a/workloads/p02/sequential/micro_seq.cc b/workloads/p02/sequential/micro_seq.cc
 new file mode 100644
-index 0000000000..4f97264109
+index 0000000000..1d2b057d54
 --- /dev/null
 +++ b/workloads/p02/sequential/micro_seq.cc
 @@ -0,0 +1,100 @@
@@ -2624,7 +2681,7 @@ index 0000000000..4f97264109
 +    uint64_t total = 0;
 +    uint64_t totalIterations = uint64_t(warmup) + iters;
 +
-+    // Faz o trabalho de cada thread, uma de cada vez.
++    // Faz o trabalho de cada thread
 +    for (unsigned tid = 0; tid < threads; tid++) {
 +        std::mt19937 generator(seed + tid);
 +        std::uniform_real_distribution<double> distribution(0.0, 1.0);
@@ -2653,6 +2710,76 @@ index 0000000000..4f97264109
 +    std::cout << "Resultado: " << total << "\n";
 +
 +    return 0;
++}
+diff --git a/workloads/p02/teste_cache_threads.cc b/workloads/p02/teste_cache_threads.cc
+new file mode 100644
+index 0000000000..34f9cb3d4c
+--- /dev/null
++++ b/workloads/p02/teste_cache_threads.cc
+@@ -0,0 +1,64 @@
++#include <atomic>
++#include <iostream>
++#include <thread>
++
++#include <gem5/m5ops.h>
++
++constexpr unsigned increments = 1000;
++
++alignas(64) std::atomic<unsigned> counter{0};
++alignas(64) std::atomic<unsigned> turn{0};
++alignas(64) std::atomic<unsigned> stage{0};
++
++void participant(unsigned tid)
++{
++    if (tid == 1) {
++        stage.store(1, std::memory_order_release);
++
++        while (stage.load(std::memory_order_acquire) != 2) {
++        }
++    } else {
++        // Espera T1 estar pronta.
++        while (stage.load(std::memory_order_acquire) != 1) {
++        }
++
++        m5_reset_stats(0, 0);
++        stage.store(2, std::memory_order_release);
++    }
++
++    for (unsigned i = 0; i < increments; i++) {
++        while (turn.load(std::memory_order_acquire) != tid) {
++        }
++
++        counter.fetch_add(1, std::memory_order_relaxed);
++        turn.store(1 - tid, std::memory_order_release);
++    }
++
++    if (tid == 1) {
++        stage.store(3, std::memory_order_release);
++
++        while (stage.load(std::memory_order_acquire) != 4) {
++        }
++    } else {
++        // Espera T1 terminar antes de salvar.
++        while (stage.load(std::memory_order_acquire) != 3) {
++        }
++
++        m5_dump_stats(0, 0);
++        stage.store(4, std::memory_order_release);
++    }
++}
++
++int main()
++{
++    std::thread thread(participant, 1);
++
++    participant(0);
++    thread.join();
++
++    unsigned result = counter.load(std::memory_order_relaxed);
++
++    std::cout << "Resultado: " << result << "\n";
++
++    return result != 2 * increments;
 +}
 diff --git a/workloads/p02/teste_m5_barrier.cc b/workloads/p02/teste_m5_barrier.cc
 new file mode 100644
